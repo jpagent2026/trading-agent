@@ -958,15 +958,22 @@ def start_stop_renewal_thread():
 #                  10th session Nov 12, sold the morning of Nov 13; ORLY: 10th session Nov 27, flagged
 #                  for Mon Nov 30).
 # Before a target or time-stop sell, the working broker stop(s) for those shares are cancelled and
-# confirmed cancelled (if one filled meanwhile, nothing is sold). If our sell is then rejected, the
-# stop is put back at the same price, so a position is never left without its stop.
+# confirmed cancelled (if one filled meanwhile, nothing is sold). If our sell is then rejected (at
+# submit, or a moment later after Alpaca first accepted it), the GTC stop is put back at the ORIGINAL
+# stop price for any remaining shares, so a position is never left without its stop.
+# After a sell is accepted, a short follow-up poll (see EXIT_SELL_FOLLOWUP_SECONDS) watches it in a
+# background job — it does not block the FastAPI event loop. At the start of the next check, any long
+# with no working stop and no live exit sell also gets its stop restored (unless the last price is
+# already at or below the stop, in which case the stop-fallback sell handles it).
 #
 # Sell-only: this code path submits only SELL orders for at most the long quantity held. It never
 # buys, never shorts, never covers, and skips short positions entirely.
 # Flag: EXIT_CHECKS_ENABLED (default off). When off, the same checks run as a read-only preview
-# ("would_exit") and nothing is cancelled or submitted.
-# Same gates as a sell sent to /approve: market must be open, and the 3% daily-loss halt applies
-# (a halted day skips the exit, exactly like /approve's halt blocks the routine's sells today).
+# ("would_exit" / "would_restore_stop") and nothing is cancelled or submitted.
+# The market must be open to send a sell. The 3% daily-loss halt does NOT block these in-app sell-only
+# exits (2R target, 10-day time stop, and the stop fallback). New buys stay blocked by the halt on
+# /approve exactly as before. A halted day is recorded on the exit row and the run summary
+# (halted_day: true).
 # No risk rule is read for sizing or changed here.
 EXIT_TARGET_R = 2.0
 EXIT_TIME_STOP_SESSIONS = 10
@@ -977,8 +984,14 @@ EXIT_EARLY_CLOSE_LEAD_MIN = 15     # on an early close, the afternoon check runs
 EXIT_LAST_CALL_MIN = 5             # no new check starts in the last 5 min of the session
 EXIT_LOOP_SECONDS = 30
 EXIT_ORDER_PREFIX = "a200x"
-EXIT_CHECK_STATE = {"thread_started": False, "last_run_at": None, "last_slot": None,
+EXIT_RESTORE_PREFIX = "a200xr"
+EXIT_SELL_FOLLOWUP_SECONDS = 45   # poll an accepted exit sell this long for a late reject/cancel/expire
+EXIT_SELL_FOLLOWUP_POLL = 2.0     # seconds between follow-up polls
+EXIT_CHECK_STATE = {"thread_started": False, "followup_thread_started": False,
+                    "last_run_at": None, "last_slot": None,
                     "last_result": None, "last_error": None, "schedule_today": None}
+EXIT_FOLLOWUPS = []               # accepted exit sells waiting for a late-reject check
+EXIT_FOLLOWUP_LOCK = threading.Lock()
 LIVE_ORDER_STATUSES = ("new", "accepted", "pending_new", "partially_filled", "held",
                        "accepted_for_bidding", "pending_replace", "pending_cancel", "calculated")
 DEAD_ORDER_STATUSES = ("canceled", "cancelled", "expired", "rejected", "replaced", "done_for_day")
@@ -1005,9 +1018,12 @@ def init_exit_checks_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 entry_key TEXT, attempt INTEGER, client_order_id TEXT UNIQUE,
                 symbol TEXT, qty INTEGER, reason TEXT, trigger_price REAL, stop_price REAL, target REAL,
-                order_id TEXT, status TEXT, fill_price REAL, time TEXT, updated_at TEXT, detail TEXT
+                order_id TEXT, status TEXT, fill_price REAL, time TEXT, updated_at TEXT, detail TEXT,
+                halted_day INTEGER DEFAULT 0, stop_restored INTEGER DEFAULT 0,
+                restore_order_id TEXT, restore_qty INTEGER
             )
         """)
+        _ensure_exit_columns(conn)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS exit_check_runs (
                 run_date TEXT, slot TEXT, started_at TEXT, finished_at TEXT, enabled INTEGER, summary TEXT,
@@ -1015,6 +1031,19 @@ def init_exit_checks_db():
             )
         """)
         conn.commit()
+
+
+def _ensure_exit_columns(conn):
+    """Add columns introduced after the first deploy, so an existing ledger keeps working."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(exits)").fetchall()}
+    for name, decl in (
+        ("halted_day", "INTEGER DEFAULT 0"),
+        ("stop_restored", "INTEGER DEFAULT 0"),
+        ("restore_order_id", "TEXT"),
+        ("restore_qty", "INTEGER"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE exits ADD COLUMN {name} {decl}")
 
 
 def _db_rows(sql, args=()):
@@ -1217,7 +1246,10 @@ def evaluate_position(client, position, plan, live_orders, today, price):
 
 
 def latest_exit_for(entry_key):
-    rows = _db_rows("SELECT * FROM exits WHERE entry_key = ? ORDER BY attempt DESC LIMIT 1", (entry_key,))
+    """Latest actual exit sell for this entry. Ignores stop-restore rows so a safety-net restore
+    cannot look like an in-flight exit and block a later target, time-stop or stop-fallback sell."""
+    rows = _db_rows("SELECT * FROM exits WHERE entry_key = ? AND IFNULL(reason, '') IN ('stop','target_2R','time_stop') "
+                    "ORDER BY attempt DESC LIMIT 1", (entry_key,))
     return rows[0] if rows else None
 
 
@@ -1275,6 +1307,248 @@ def _restore_stops(client, symbol, cancelled):
             print(f"EXIT_CHECK restore stop failed {symbol}: {e}")
 
 
+def restore_stop_client_order_id(entry_key, attempt):
+    """Deterministic, unique, and within Alpaca's 48-character client_order_id limit."""
+    suffix = f"-r{attempt}"
+    prefix = f"{EXIT_RESTORE_PREFIX}-"
+    safe = "".join(ch for ch in str(entry_key) if ch.isalnum() or ch in "-_")
+    safe = safe[: max(1, 48 - len(prefix) - len(suffix))]
+    return f"{prefix}{safe}{suffix}"
+
+
+def _next_restore_client_order_id(client, entry_key):
+    """Return (client_order_id, attempt), or (None, attempt) if a live restore order is already there."""
+    for attempt in range(1, 51):
+        coid = restore_stop_client_order_id(entry_key, attempt)
+        try:
+            order = client.get_order_by_client_id(coid)
+        except Exception:
+            return coid, attempt
+        if order_status_str(order) in LIVE_ORDER_STATUSES:
+            return None, attempt
+    return None, 50
+
+
+def place_restored_stop(client, symbol, qty, stop_price, entry_key):
+    """Place one GTC SELL stop at the original stop price for the remaining long qty.
+    Idempotent: does nothing if a working stop or a live exit sell is already there, or if a restore
+    with our deterministic client_order_id is already live. Sell-only; never falls through to a
+    market exit (the stop-fallback path handles a price already through the stop)."""
+    held = int(get_position_qty(client, symbol))
+    if held <= 0:
+        return {"outcome": "skipped", "detail": "no_long_position", "qty": 0}
+    live = list_live_orders(client, symbol)
+    if working_sell_stops(live):
+        return {"outcome": "skipped", "detail": "already_protected", "qty": 0}
+    if open_non_stop_sells(live):
+        return {"outcome": "skipped", "detail": "open_sell_order_exists", "qty": 0}
+    qty = min(int(qty or 0) or held, held)
+    if qty <= 0 or stop_price is None:
+        return {"outcome": "skipped", "detail": "missing_qty_or_stop", "qty": 0}
+    coid, attempt = _next_restore_client_order_id(client, entry_key)
+    if coid is None:
+        return {"outcome": "skipped", "detail": f"restore_already_live (attempt {attempt})", "qty": 0}
+    req = StopOrderRequest(symbol=symbol, qty=qty, side=OrderSide.SELL, time_in_force=TimeInForce.GTC,
+                           stop_price=round(float(stop_price), 2), client_order_id=coid)
+    assert req.side == OrderSide.SELL
+    try:
+        order = client.submit_order(req)
+    except Exception as e:
+        print(f"EXIT_CHECK restore stop failed {symbol}: {e}")
+        return {"outcome": "error", "detail": f"restore_failed: {e}", "qty": qty, "client_order_id": coid}
+    oid = str(getattr(order, "id", "") or "")
+    return {"outcome": "restored", "detail": f"restored GTC stop {oid} client_order_id {coid} qty={qty} stop={stop_price}",
+            "qty": qty, "order_id": oid, "client_order_id": coid, "stop_price": float(stop_price)}
+
+
+def enqueue_exit_followup(job):
+    with EXIT_FOLLOWUP_LOCK:
+        if any(j.get("client_order_id") == job.get("client_order_id") for j in EXIT_FOLLOWUPS):
+            return
+        EXIT_FOLLOWUPS.append(job)
+
+
+def _order_filled_qty(order):
+    return int(round(_f(getattr(order, "filled_qty", 0)) or 0))
+
+
+def _exit_sell_is_fully_filled(order, held):
+    st = order_status_str(order)
+    filled = _order_filled_qty(order)
+    qty = int(round(_f(getattr(order, "qty", 0)) or 0))
+    if st == "filled":
+        return True
+    if qty and filled >= qty:
+        return True
+    if held <= 0 and filled > 0:
+        return True
+    return False
+
+
+def _apply_restore_to_exit_row(coid, result, suffix):
+    fields = {"detail": suffix}
+    if result.get("outcome") == "restored":
+        fields["stop_restored"] = 1
+        fields["restore_order_id"] = result.get("order_id") or ""
+        fields["restore_qty"] = result.get("qty") or 0
+    update_exit(coid, **fields)
+
+
+def handle_exit_sell_followup(client, job):
+    """One look at an accepted exit sell. If it has since died unfilled or partly filled, restore the stop."""
+    coid = job["client_order_id"]
+    symbol = job["symbol"]
+    row = None
+    rows = _db_rows("SELECT * FROM exits WHERE client_order_id = ?", (coid,))
+    row = rows[0] if rows else None
+    try:
+        if job.get("order_id"):
+            order = client.get_order_by_id(job["order_id"])
+        else:
+            order = client.get_order_by_client_id(coid)
+    except Exception:
+        order = None
+    if order is None:
+        return {"done": False, "detail": "order_not_found"}
+    st = order_status_str(order)
+    if row is not None:
+        update_exit(coid, order_id=str(getattr(order, "id", "") or row.get("order_id") or ""),
+                    status=st, fill_price=_f(getattr(order, "filled_avg_price", None)))
+    held = int(get_position_qty(client, symbol))
+    if _exit_sell_is_fully_filled(order, held):
+        return {"done": True, "detail": f"exit_filled status={st}", "status": st}
+    if st in LIVE_ORDER_STATUSES:
+        return {"done": False, "detail": f"still_live status={st}", "status": st}
+    if st not in ("rejected", "canceled", "cancelled", "expired"):
+        return {"done": False, "detail": f"unhandled status={st}", "status": st}
+    if held <= 0:
+        return {"done": True, "detail": f"late_{st}_no_position", "status": st}
+    result = place_restored_stop(client, symbol, held, job.get("stop_price"), job["entry_key"])
+    suffix = f"late_{st} filled_qty={_order_filled_qty(order)} held={held} {result['detail']}"
+    if row is not None:
+        prior = row.get("detail") or ""
+        _apply_restore_to_exit_row(coid, result, f"{prior}; {suffix}".strip("; "))
+    print(f"EXIT_CHECK followup {symbol} {suffix}")
+    return {"done": True, "detail": suffix, "status": st, "restore": result}
+
+
+def process_exit_followups(client=None, sleep=time_module.sleep):
+    """One pass over pending accepted exit sells. The follow-up thread (and each exit_check_tick)
+    calls this often; it never waits out the window in place, so it does not block a check slot
+    or the event loop. sleep is accepted for the same signature as the other exit helpers."""
+    del sleep  # kept in the signature so callers can pass the same sleep= they use elsewhere
+    with EXIT_FOLLOWUP_LOCK:
+        jobs = list(EXIT_FOLLOWUPS)
+    if not jobs:
+        return []
+    client = client or get_trading_client()
+    now = time_module.monotonic()
+    finished, results = [], []
+    for job in jobs:
+        outcome = handle_exit_sell_followup(client, job)
+        outcome["client_order_id"] = job.get("client_order_id")
+        outcome["symbol"] = job.get("symbol")
+        started = job.get("started_mono")
+        if started is None:
+            started = now
+            job["started_mono"] = started
+        timed_out = (now - started) >= job.get("timeout", EXIT_SELL_FOLLOWUP_SECONDS)
+        if outcome.get("done"):
+            finished.append(job)
+            results.append(outcome)
+            continue
+        if timed_out:
+            # Sell still live (or unhandled) after the window: leave it, do not place a second sell.
+            outcome["detail"] = f"followup_timed_out_{outcome.get('detail')}"
+            finished.append(job)
+            results.append(outcome)
+            continue
+        results.append(outcome)
+    if finished:
+        done_ids = {j.get("client_order_id") for j in finished}
+        with EXIT_FOLLOWUP_LOCK:
+            EXIT_FOLLOWUPS[:] = [j for j in EXIT_FOLLOWUPS if j.get("client_order_id") not in done_ids]
+    return results
+
+
+def _followup_loop():
+    while True:
+        try:
+            if EXIT_FOLLOWUPS:
+                process_exit_followups()
+        except Exception as e:
+            print(f"EXIT_CHECK followup loop failed: {e}")
+        time_module.sleep(EXIT_SELL_FOLLOWUP_POLL)
+
+
+def start_exit_followup_thread():
+    if EXIT_CHECK_STATE["followup_thread_started"]:
+        return None
+    t = threading.Thread(target=_followup_loop, name="exit-followups", daemon=True)
+    t.start()
+    EXIT_CHECK_STATE["followup_thread_started"] = True
+    return t
+
+
+def restore_missing_stops(client, positions, enabled, summary):
+    """Safety net at the start of a check: a long with no working stop and no live exit sell gets
+    its GTC stop put back at the original stop price, unless the last price is already at or below
+    the stop (the stop-fallback sell handles that). Dry run reports would_restore_stop only."""
+    for p in positions:
+        symbol = str(p.symbol).upper()
+        try:
+            qty = float(p.qty)
+        except Exception:
+            qty = 0
+        if qty <= 0:
+            continue
+        try:
+            live = list_live_orders(client, symbol)
+            if working_sell_stops(live) or open_non_stop_sells(live):
+                continue
+            plan = resolve_plan(client, symbol, p, live, persist=enabled)
+            stop = plan.get("original_stop") if plan else None
+            if stop is None and live:
+                # resolve_plan may have nothing; leave it — we cannot invent a stop price
+                pass
+            if stop is None:
+                continue
+            price = latest_trade_price(symbol)
+            if price is None:
+                price = _f(getattr(p, "current_price", None))
+            if price is not None and price <= stop:
+                continue   # stop-fallback sell, not a restore
+            entry = {"symbol": symbol, "qty": int(qty), "stop": stop,
+                     "entry_key": plan.get("entry_key") if plan else None,
+                     "last_price": price, "reason": "missing_stop"}
+            if not enabled:
+                summary["would_restore_stop"].append(entry)
+                continue
+            result = place_restored_stop(client, symbol, int(qty), stop, plan["entry_key"])
+            entry["detail"] = result["detail"]
+            entry["outcome"] = result["outcome"]
+            if result["outcome"] == "restored":
+                now = datetime.now(ET).isoformat()
+                coid = result["client_order_id"]
+                halted = 1 if summary.get("halted_day") else 0
+                with sqlite3.connect(DB_PATH) as conn:
+                    conn.execute("""INSERT OR IGNORE INTO exits (entry_key, attempt, client_order_id, symbol, qty, reason,
+                                    trigger_price, stop_price, target, order_id, status, fill_price, time, updated_at, detail,
+                                    halted_day, stop_restored, restore_order_id, restore_qty)
+                                    VALUES (?, ?, ?, ?, ?, 'stop_restore', ?, ?, ?, ?, 'restored', NULL, ?, ?, ?, ?, 1, ?, ?)""",
+                                 (plan["entry_key"], 0, coid, symbol, result["qty"], price, stop,
+                                  plan.get("target"), result.get("order_id") or "", now, now,
+                                  f"safety_net {result['detail']}", halted, result.get("order_id") or "",
+                                  result["qty"]))
+                    conn.commit()
+                summary["stops_restored"].append(entry)
+            elif result["outcome"] == "error":
+                summary["errors"].append({"symbol": symbol, "detail": result["detail"]})
+            # skipped (already_protected / open sell / live restore): nothing to report
+        except Exception as e:
+            summary["errors"].append({"symbol": symbol, "detail": f"restore_missing_stops {type(e).__name__}: {e}"})
+
+
 def execute_exit(client, d, sleep=time_module.sleep):
     """Send the exit for one decision. Returns (outcome, detail). Idempotent per entry_key."""
     symbol, key = d["symbol"], d["entry_key"]
@@ -1299,9 +1573,14 @@ def execute_exit(client, d, sleep=time_module.sleep):
         return "skipped", "broker_stop_working (the broker stop handles this; no second sell)"
     if not is_market_open(client):
         return "skipped", "market_closed"
-    can_trade, change = check_daily_loss_limit(client)
-    if not can_trade:
-        return "skipped", f"daily_loss_halt ({change:.2f}%): same halt /approve applies to sells; not bypassed"
+    # Sell-only exits go through on a 3% halted day (target, time stop, and stop fallback).
+    # New buys stay blocked on /approve. The halt is recorded, not used as a gate here.
+    try:
+        can_trade, change = check_daily_loss_limit(client)
+        halted_day = not can_trade
+    except Exception:
+        halted_day, change = False, 0.0
+    d["halted_day"] = halted_day
     cancelled = []
     for s in stops:
         try:
@@ -1322,12 +1601,15 @@ def execute_exit(client, d, sleep=time_module.sleep):
     qty = int(held)
     coid = exit_client_order_id(key, attempt)
     now = datetime.now(ET).isoformat()
+    halted = 1 if d.get("halted_day") else 0
     with sqlite3.connect(DB_PATH) as conn:   # write-ahead: a restart after this line reuses the same id
         conn.execute("""INSERT OR IGNORE INTO exits (entry_key, attempt, client_order_id, symbol, qty, reason,
-                        trigger_price, stop_price, target, order_id, status, fill_price, time, updated_at, detail)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, ?, ?)""",
+                        trigger_price, stop_price, target, order_id, status, fill_price, time, updated_at, detail,
+                        halted_day, stop_restored)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, ?, ?, ?, 0)""",
                      (key, attempt, coid, symbol, qty, d["reason"], d["last_price"], d["stop"], d["target"],
-                      now, now, f"sessions_held={d['sessions_held']} plan={d['plan_source']}"))
+                      now, now, f"sessions_held={d['sessions_held']} plan={d['plan_source']} halted_day={bool(halted)}",
+                      halted))
         conn.commit()
     try:
         order = _submit_exit_sell(client, symbol, qty, held, coid)
@@ -1348,7 +1630,13 @@ def execute_exit(client, d, sleep=time_module.sleep):
     _db_exec("UPDATE position_plans SET status = 'exiting', updated_at = ? WHERE entry_key = ?", (now, key))
     log_signal("sell", symbol, "allowed",
                f"exit_check {d['reason']} sell {qty} order {order.id} trigger={d['last_price']} "
-               f"stop={d['stop']} target={d['target']} sessions={d['sessions_held']}")
+               f"stop={d['stop']} target={d['target']} sessions={d['sessions_held']} "
+               f"halted_day={bool(d.get('halted_day'))}")
+    enqueue_exit_followup({"client_order_id": coid, "order_id": str(order.id), "symbol": symbol,
+                           "entry_key": key, "stop_price": d.get("stop"), "qty": qty,
+                           "halted_day": bool(d.get("halted_day")),
+                           "started_mono": time_module.monotonic(),
+                           "timeout": EXIT_SELL_FOLLOWUP_SECONDS})
     return "sent", f"order {order.id} client_order_id {coid}"
 
 
@@ -1360,12 +1648,20 @@ def run_exit_checks(client=None, now=None, slot="manual", enabled=None, sleep=ti
         now = now or datetime.now(ET)
         today = now.date()
         summary = {"at": now.isoformat(), "slot": slot, "enabled": enabled, "dry_run": not enabled,
-                   "positions_checked": 0, "exits_sent": 0, "would_exit": [], "sent": [], "skipped": [],
-                   "errors": []}
+                   "positions_checked": 0, "exits_sent": 0, "would_exit": [], "would_restore_stop": [],
+                   "sent": [], "skipped": [], "errors": [], "stops_restored": [],
+                   "halted_day": False, "daily_change_pct": None}
+        try:
+            can_trade, change = check_daily_loss_limit(client)
+            summary["halted_day"] = not can_trade
+            summary["daily_change_pct"] = round(change, 4)
+        except Exception:
+            pass
         if enabled:
-            for row in _db_rows("SELECT * FROM exits WHERE status NOT IN ('filled','canceled','cancelled','expired','rejected')"):
+            for row in _db_rows("SELECT * FROM exits WHERE status NOT IN ('filled','canceled','cancelled','expired','rejected','restored')"):
                 refresh_exit_order(client, row)
         positions = client.get_all_positions()
+        restore_missing_stops(client, positions, enabled, summary)
         held_symbols = set()
         for p in positions:
             symbol = str(p.symbol).upper()
@@ -1391,10 +1687,12 @@ def run_exit_checks(client=None, now=None, slot="manual", enabled=None, sleep=ti
                                                "sessions_held": d["sessions_held"], "plan_source": d["plan_source"]})
                     continue
                 if not enabled:
+                    d["halted_day"] = summary.get("halted_day", False)
                     summary["would_exit"].append(d)
                     continue
                 outcome, detail = execute_exit(client, d, sleep=sleep)
-                entry = {"symbol": symbol, "reason": d["reason"], "trigger_price": price, "detail": detail}
+                entry = {"symbol": symbol, "reason": d["reason"], "trigger_price": price, "detail": detail,
+                         "halted_day": bool(d.get("halted_day"))}
                 if outcome == "sent":
                     summary["exits_sent"] += 1
                     summary["sent"].append(entry)
@@ -1413,7 +1711,10 @@ def run_exit_checks(client=None, now=None, slot="manual", enabled=None, sleep=ti
         EXIT_CHECK_STATE["last_run_at"] = now.isoformat()
         EXIT_CHECK_STATE["last_slot"] = slot
         print(f"EXIT_CHECK slot={slot} enabled={enabled} checked={summary['positions_checked']} "
-              f"sent={summary['exits_sent']} would_exit={len(summary['would_exit'])} errors={len(summary['errors'])}")
+              f"sent={summary['exits_sent']} would_exit={len(summary['would_exit'])} "
+              f"would_restore_stop={len(summary['would_restore_stop'])} "
+              f"stops_restored={len(summary['stops_restored'])} halted_day={summary['halted_day']} "
+              f"errors={len(summary['errors'])}")
         return summary
 
 
@@ -1462,6 +1763,7 @@ def exit_check_tick(now=None, client=None, sleep=time_module.sleep):
     now = now or datetime.now(ET)
     try:
         client = client or get_trading_client()
+        process_exit_followups(client, sleep=sleep)
         cached = EXIT_CHECK_STATE.get("_schedule_cache")
         if cached and cached[0] == now.date():
             schedule = cached[1]
@@ -1499,10 +1801,12 @@ def _exit_check_loop():
 
 def start_exit_check_thread():
     if EXIT_CHECK_STATE["thread_started"]:
+        start_exit_followup_thread()
         return None
     t = threading.Thread(target=_exit_check_loop, name="exit-checks", daemon=True)
     t.start()
     EXIT_CHECK_STATE["thread_started"] = True
+    start_exit_followup_thread()
     return t
 
 
@@ -1518,6 +1822,9 @@ def exit_checks_summary():
     return {"enabled": exit_checks_enabled(), "thread_started": EXIT_CHECK_STATE["thread_started"],
             "last_run_at": EXIT_CHECK_STATE["last_run_at"], "last_slot": EXIT_CHECK_STATE["last_slot"],
             "exits_sent_last_run": last.get("exits_sent"), "would_exit_last_run": len(last.get("would_exit") or []),
+            "would_restore_stop_last_run": len(last.get("would_restore_stop") or []),
+            "stops_restored_last_run": len(last.get("stops_restored") or []),
+            "halted_day_last_run": last.get("halted_day"),
             "last_error": EXIT_CHECK_STATE["last_error"]}
 # === EXIT CHECKS (END) ===
 
@@ -1863,7 +2170,9 @@ def exits_status(limit: int = 20):
         "flag": "EXIT_CHECKS_ENABLED (default off; off = preview only, no orders)",
         "rules": {"stop": "last price <= stop and no broker stop working",
                   "target_2R": f"last price >= entry + {EXIT_TARGET_R:g} x (entry - original stop)",
-                  "time_stop": f"{EXIT_TIME_STOP_SESSIONS} full trading sessions held after the entry day"},
+                  "time_stop": f"{EXIT_TIME_STOP_SESSIONS} full trading sessions held after the entry day",
+                  "halted_day": "3% daily-loss halt does not block these sell-only exits; new buys stay blocked on /approve",
+                  "late_reject": "an accepted exit sell that is later rejected, canceled or expired gets its GTC stop restored at the original stop for remaining qty"},
         "schedule_et": (f"trading days at {EXIT_MORNING_ET.strftime('%H:%M')} and {EXIT_AFTERNOON_ET.strftime('%H:%M')} "
                         f"(early close: {EXIT_EARLY_CLOSE_LEAD_MIN} min before the close)"),
         "schedule_today": EXIT_CHECK_STATE["schedule_today"],
