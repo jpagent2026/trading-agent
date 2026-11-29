@@ -451,12 +451,50 @@ def test_rejected_sell_puts_the_stop_back(main):
 
 # ---------------------------------------------------------------- halt + market gates
 
-def test_daily_loss_halt_still_applies_to_exits(main):
+def test_halt_day_allows_target_exit(main):
     fake = FakeAlpaca(equity=2900.0, last_equity=3000.0)   # -3.33% <= -3% halt
     orly(main, fake, price=97.50)
     out = run(main, fake, TUE_PM)
+    assert out["halted_day"] is True and out["exits_sent"] == 1
+    assert len(fake.sells()) == 1 and fake.sells()[0].side == OrderSide.SELL
+    row = main.recent_exits()[0]
+    assert row["reason"] == "target_2R" and row["halted_day"] == 1
+    assert "halted_day=True" in (row["detail"] or "")
+
+
+def test_halt_day_allows_time_stop_exit(main):
+    fake = FakeAlpaca(equity=2900.0, last_equity=3000.0)
+    orly(main, fake, price=95.00)
+    out = run(main, fake, MON_AM)
+    assert out["halted_day"] is True and out["exits_sent"] == 1
+    assert main.recent_exits()[0]["reason"] == "time_stop"
+    assert main.recent_exits()[0]["halted_day"] == 1
+
+
+def test_halt_day_allows_stop_fallback_exit(main):
+    fake = FakeAlpaca(equity=2900.0, last_equity=3000.0)
+    orly(main, fake, price=88.00, stop_live=False)
+    out = run(main, fake, TUE_PM)
+    assert out["halted_day"] is True and out["exits_sent"] == 1
+    assert main.recent_exits()[0]["reason"] == "stop" and main.recent_exits()[0]["halted_day"] == 1
+    assert len(fake.sells()) == 1
+
+
+def test_halt_day_buy_via_approve_still_blocked(main):
+    fake = FakeAlpaca(equity=2900.0, last_equity=3000.0)
+    with patch.object(main, "get_trading_client", return_value=fake):
+        resp = TestClient(main.app).post("/approve", json={"action": "buy", "ticker": "DD", "stop": 147.40}).json()
+    assert resp["status"] == "halted" and resp["reason"] == "daily_loss_limit"
+    assert fake.submitted == []
+
+
+def test_halt_day_dry_run_previews_and_does_not_trade(main):
+    fake = FakeAlpaca(equity=2900.0, last_equity=3000.0)
+    orly(main, fake, price=97.50)
+    out = run(main, fake, TUE_PM, enabled=False)
+    assert out["halted_day"] is True and out["dry_run"] is True and out["exits_sent"] == 0
     assert fake.submitted == [] and fake.cancelled == []
-    assert any("daily_loss_halt" in s.get("detail", "") for s in out["skipped"])
+    assert out["would_exit"][0]["reason"] == "target_2R" and out["would_exit"][0]["halted_day"] is True
 
 
 def test_market_closed_sends_nothing(main):
@@ -572,6 +610,147 @@ def test_flag_off_does_not_write_plans(main):
     orly(main, fake, price=93.0, plan=False)
     run(main, fake, TUE_PM, enabled=False)
     assert main.get_plan("entry-orly") is None
+
+
+# ---------------------------------------------------------------- late reject + stop restore
+
+def _stop_reqs(fake):
+    return [r for r in fake.submitted if isinstance(r, StopOrderRequest)]
+
+
+def test_late_reject_restores_the_stop(main):
+    fake = FakeAlpaca()
+    orly(main, fake, price=97.50)
+    out = run(main, fake, TUE_PM)
+    assert out["exits_sent"] == 1 and _stop_reqs(fake) == []
+    sell = fake.sells()[0]
+    order = fake.get_order_by_client_id(sell.client_order_id)
+    assert order.status.value == "accepted"
+    order.status = SimpleNamespace(value="rejected")
+    results = main.process_exit_followups(fake, sleep=NOSLEEP)
+    assert results and results[0]["done"] is True
+    stops = _stop_reqs(fake)
+    assert len(stops) == 1
+    assert stops[0].stop_price == 88.45 and float(stops[0].qty) == 8
+    assert stops[0].side == OrderSide.SELL and stops[0].time_in_force == TimeInForce.GTC
+    assert stops[0].client_order_id.startswith("a200xr-")
+    row = main.recent_exits()[0]
+    assert row["status"] == "rejected" and row["stop_restored"] == 1
+    assert row["restore_qty"] == 8 and row["restore_order_id"]
+    assert "late_rejected" in (row["detail"] or "")
+
+
+def test_late_cancel_partial_fill_restores_stop_for_remaining_qty(main):
+    fake = FakeAlpaca()
+    orly(main, fake, price=97.50)
+    run(main, fake, TUE_PM)
+    sell = fake.sells()[0]
+    order = fake.get_order_by_client_id(sell.client_order_id)
+    order.status = SimpleNamespace(value="canceled")
+    order.filled_qty = "3"
+    order.filled_avg_price = "97.20"
+    fake.positions["ORLY"].qty = "5"
+    main.process_exit_followups(fake, sleep=NOSLEEP)
+    stops = _stop_reqs(fake)
+    assert len(stops) == 1 and float(stops[0].qty) == 5 and stops[0].stop_price == 88.45
+    row = main.recent_exits()[0]
+    assert row["stop_restored"] == 1 and row["restore_qty"] == 5
+    assert "late_canceled" in (row["detail"] or "")
+
+
+def test_next_run_safety_net_restores_missing_stop(main):
+    """Follow-up never ran (a crash): the next check puts the stop back if the position is still open
+    and still above the stop, with no working stop and no live exit sell."""
+    fake = FakeAlpaca()
+    orly(main, fake, price=93.00, stop_live=False)
+    out = run(main, fake, TUE_PM)
+    assert out["exits_sent"] == 0 and out["skipped"][0]["reason"] == "no_exit_applies"
+    stops = _stop_reqs(fake)
+    assert len(stops) == 1 and stops[0].stop_price == 88.45 and float(stops[0].qty) == 8
+    assert stops[0].time_in_force == TimeInForce.GTC and stops[0].client_order_id.startswith("a200xr-")
+    assert out["stops_restored"][0]["symbol"] == "ORLY"
+    rows = [r for r in main.recent_exits() if r["reason"] == "stop_restore"]
+    assert len(rows) == 1 and rows[0]["stop_restored"] == 1
+
+
+def test_no_duplicate_restore(main):
+    fake = FakeAlpaca()
+    orly(main, fake, price=93.00, stop_live=False)
+    run(main, fake, TUE_PM)
+    run(main, fake, TUE_PM + timedelta(minutes=5))
+    assert len(_stop_reqs(fake)) == 1
+
+
+def test_late_reject_then_safety_net_does_not_duplicate(main):
+    fake = FakeAlpaca()
+    orly(main, fake, price=97.50)
+    run(main, fake, TUE_PM)
+    order = fake.get_order_by_client_id(fake.sells()[0].client_order_id)
+    order.status = SimpleNamespace(value="rejected")
+    main.process_exit_followups(fake, sleep=NOSLEEP)
+    assert len(_stop_reqs(fake)) == 1
+    # price now back below the 2R target so the next run is a safety-net check, not another exit
+    main._prices["ORLY"] = 93.00
+    fake.positions["ORLY"].current_price = "93.00"
+    run(main, fake, TUE_PM + timedelta(minutes=10))
+    assert len(_stop_reqs(fake)) == 1
+
+
+def test_dry_run_reports_would_restore_stop_and_does_not_trade(main):
+    fake = FakeAlpaca()
+    orly(main, fake, price=93.00, stop_live=False)
+    out = run(main, fake, TUE_PM, enabled=False)
+    assert out["dry_run"] is True and out["exits_sent"] == 0
+    assert fake.submitted == [] and fake.cancelled == []
+    assert main.recent_exits() == []
+    assert out["would_exit"] == []
+    assert out["would_restore_stop"][0]["symbol"] == "ORLY"
+    assert out["would_restore_stop"][0]["stop"] == 88.45
+
+
+def test_followup_still_live_does_not_restore_or_place_a_second_sell(main):
+    fake = FakeAlpaca()
+    orly(main, fake, price=97.50)
+    run(main, fake, TUE_PM)
+    results = main.process_exit_followups(fake, sleep=NOSLEEP)
+    assert results and results[0]["done"] is False
+    assert _stop_reqs(fake) == []
+    assert len(fake.sells()) == 1
+    assert main.EXIT_FOLLOWUPS   # still queued
+
+
+def test_safety_net_does_not_block_stop_fallback_when_price_is_through(main):
+    fake = FakeAlpaca()
+    orly(main, fake, price=88.00, stop_live=False)
+    out = run(main, fake, TUE_PM)
+    assert out["stops_restored"] == [] and out["would_restore_stop"] == []
+    assert out["exits_sent"] == 1 and main.recent_exits()[0]["reason"] == "stop"
+    assert _stop_reqs(fake) == [] and len(fake.sells()) == 1
+
+
+def test_tick_after_slot_still_runs_late_reject_followup(main, monkeypatch):
+    monkeypatch.setenv("EXIT_CHECKS_ENABLED", "true")
+    fake = FakeAlpaca()
+    orly(main, fake, price=97.50)
+    assert main.exit_check_tick(et(2026, 11, 17, 14, 0), fake, sleep=NOSLEEP) == "afternoon"
+    assert len(fake.sells()) == 1 and _stop_reqs(fake) == []
+    fake.get_order_by_client_id(fake.sells()[0].client_order_id).status = SimpleNamespace(value="rejected")
+    assert main.exit_check_tick(et(2026, 11, 17, 14, 1), fake, sleep=NOSLEEP) is None  # slot already done
+    stops = _stop_reqs(fake)
+    assert len(stops) == 1 and stops[0].stop_price == 88.45
+
+
+def test_exits_status_surfaces_restore_and_halt(main):
+    fake = FakeAlpaca(equity=2900.0, last_equity=3000.0)
+    orly(main, fake, price=93.00, stop_live=False)
+    run(main, fake, TUE_PM, enabled=False)
+    with patch.object(main, "get_trading_client", return_value=fake):
+        body = TestClient(main.app).get("/exits/status").json()
+    assert body["halted_day_last_run"] is True
+    assert body["would_restore_stop_last_run"] == 1
+    assert body["stops_restored_last_run"] == 0
+    assert "halted_day" in body["rules"] and "late_reject" in body["rules"]
+    assert fake.submitted == []
 
 
 # ---------------------------------------------------------------- endpoints + risk settings
