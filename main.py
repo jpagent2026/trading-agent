@@ -524,6 +524,22 @@ def is_shortable(client, ticker: str) -> bool:
     except Exception:
         return False
 
+def parse_optional_sell_qty(raw):
+    """Optional qty on a /approve SELL. (None, None) if omitted, meaning sell the full long.
+    Otherwise (qty, None) for a whole number of shares >= 1, or (None, (reason, message))."""
+    if raw is None or (isinstance(raw, str) and not str(raw).strip()):
+        return None, None
+    if isinstance(raw, bool):
+        return None, ("bad_qty", "qty must be a number of shares")
+    try:
+        qty = float(raw)
+    except Exception:
+        return None, ("bad_qty", "qty must be a number of shares")
+    if not math.isfinite(qty) or qty != int(qty) or qty < 1:
+        return None, ("bad_qty", "qty must be a whole number of shares of at least 1")
+    return int(qty), None
+
+
 def parse_stop_value(stop_raw):
     """Return (stop, None) for a usable positive number, else (None, (reason, message))."""
     if stop_raw is None or (isinstance(stop_raw, str) and not stop_raw.strip()):
@@ -1942,7 +1958,11 @@ async def approve(request: Request):
 
     try:
         can_trade, daily_change = check_daily_loss_limit(client)
-        if not can_trade:
+        halted_day = not can_trade
+        # On a 3% halted day, a SELL that closes or reduces an existing long is allowed
+        # (Rook's 2 PM routine posts those through /approve until EXIT_CHECKS_ENABLED is on).
+        # New buys, shorts, and covers stay blocked, exactly as before.
+        if halted_day and action != "sell":
             reason = f"approve: daily loss limit {daily_change:.2f}%"
             log_signal(action, ticker, "blocked", reason)
             return {"status": "halted", "reason": "daily_loss_limit", "message": reason}
@@ -2088,8 +2108,19 @@ async def approve(request: Request):
             current_qty = get_position_qty(client, ticker)
             if current_qty <= 0:
                 return {"status": "ignored", "reason": "no_position", "message": f"No long position in {ticker}"}
+            held = int(abs(current_qty))
+            requested, qty_error = parse_optional_sell_qty(data.get("qty"))
+            if qty_error:
+                log_signal(action, ticker, "blocked", f"approve: {qty_error[0]} ({qty_error[1]})")
+                return {"status": "ignored", "reason": qty_error[0], "message": qty_error[1]}
+            if requested is not None and requested > held:
+                msg = f"sell qty {requested} exceeds the {held} shares held in {ticker}"
+                log_signal(action, ticker, "blocked", f"approve: qty_exceeds_position ({msg})")
+                return {"status": "ignored", "reason": "qty_exceeds_position", "message": msg}
+            qty = requested if requested is not None else held
+            # Same as a normal /approve sell: cancel the working GTC stop(s) first so the
+            # market sell is not a second sell on the same shares, then sell.
             cancel_open_stops(client, ticker)
-            qty = int(abs(current_qty))
             side = OrderSide.SELL
             order_data = MarketOrderRequest(
                 symbol=ticker,
@@ -2121,13 +2152,20 @@ async def approve(request: Request):
         if action == "buy":
             # Remember entry, ORIGINAL stop and 2R target for the exit checks. Never raises.
             record_entry_plan(ticker, order.id, entry, stop)
-        log_row = log_signal(action, ticker, "allowed", f"approve paper {action} {qty} order {order.id}")
+        detail = f"approve paper {action} {qty} order {order.id}"
+        extra = None
+        if halted_day:
+            detail += " halted_day=True"
+            extra = {"halted_day": True}
+        log_row = log_signal(action, ticker, "allowed", detail, extra=extra)
         resp = {
             "status": "success",
             "message": f"Approved paper trade placed: {action} {qty} {ticker}",
             "order_id": str(order.id),
             "qty": qty,
         }
+        if halted_day:
+            resp["halted_day"] = True
         if log_row.get("log_error"):
             resp["log_error"] = True
         return resp
