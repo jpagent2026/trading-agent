@@ -497,6 +497,7 @@ def cancel_open_stops(client, ticker: str):
         GetOrdersRequest(status=QueryOrderStatus.ALL, symbols=[ticker], after=get_today_start(), nested=True),
     ]
     seen = set()
+    cancelled = []
     for req in queries:
         try:
             orders = client.get_orders(req)
@@ -514,8 +515,10 @@ def cancel_open_stops(client, ticker: str):
             seen.add(oid)
             try:
                 client.cancel_order_by_id(o.id)
+                cancelled.append(o)
             except Exception:
                 pass
+    return cancelled
 
 def is_shortable(client, ticker: str) -> bool:
     try:
@@ -1040,6 +1043,7 @@ def init_exit_checks_db():
             )
         """)
         _ensure_exit_columns(conn)
+        _ensure_plan_columns(conn)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS exit_check_runs (
                 run_date TEXT, slot TEXT, started_at TEXT, finished_at TEXT, enabled INTEGER, summary TEXT,
@@ -1062,6 +1066,17 @@ def _ensure_exit_columns(conn):
             conn.execute(f"ALTER TABLE exits ADD COLUMN {name} {decl}")
 
 
+def _ensure_plan_columns(conn):
+    """Columns added for autonomy-mode plans (own target and time exit, era tag)."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(position_plans)").fetchall()}
+    for name, decl in (
+        ("time_exit_sessions", "INTEGER"),
+        ("mode", "TEXT"),
+    ):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE position_plans ADD COLUMN {name} {decl}")
+
+
 def _db_rows(sql, args=()):
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -1080,16 +1095,25 @@ def target_price(entry, stop, r_multiple=EXIT_TARGET_R):
     return round(entry + r_multiple * (entry - stop), 2)
 
 
-def save_plan(entry_key, symbol, entry_order_id, entry_date, entry_price, original_stop, source, status="open"):
+def save_plan(entry_key, symbol, entry_order_id, entry_date, entry_price, original_stop, source, status="open",
+              target=None, time_exit_sessions=None, mode=None):
     now = datetime.now(ET).isoformat()
-    tgt = target_price(entry_price, original_stop)
+    tgt = target if target is not None else target_price(entry_price, original_stop)
+    mode = mode or ("autonomy" if source == "autonomy" else "rules")
+    # Ensure newer columns exist on a ledger created before this deploy.
+    with sqlite3.connect(DB_PATH) as conn:
+        _ensure_plan_columns(conn)
+        conn.commit()
     _db_exec("""
         INSERT INTO position_plans (entry_key, symbol, entry_order_id, entry_date, entry_price, original_stop,
-                                    target, source, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    target, source, status, created_at, updated_at, time_exit_sessions, mode)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(entry_key) DO UPDATE SET entry_date = excluded.entry_date, entry_price = excluded.entry_price,
-            target = excluded.target, source = excluded.source, status = excluded.status, updated_at = excluded.updated_at
-    """, (entry_key, symbol, entry_order_id, entry_date, entry_price, original_stop, tgt, source, status, now, now))
+            original_stop = excluded.original_stop, target = excluded.target, source = excluded.source,
+            status = excluded.status, updated_at = excluded.updated_at,
+            time_exit_sessions = excluded.time_exit_sessions, mode = excluded.mode
+    """, (entry_key, symbol, entry_order_id, entry_date, entry_price, original_stop, tgt, source, status, now, now,
+          time_exit_sessions, mode))
     return get_plan(entry_key)
 
 
@@ -1248,15 +1272,24 @@ def evaluate_position(client, position, plan, live_orders, today, price):
     sessions = None
     if plan.get("entry_date"):
         sessions = len(trading_dates_between(client, plan["entry_date"], today))
+    is_autonomy = (plan.get("mode") == "autonomy") or (plan.get("source") == "autonomy")
+    time_needed = plan.get("time_exit_sessions")
+    if time_needed is None and not is_autonomy:
+        time_needed = EXIT_TIME_STOP_SESSIONS
+    elif time_needed is not None:
+        try:
+            time_needed = int(time_needed)
+        except Exception:
+            time_needed = None
     d = {"symbol": symbol, "qty": int(float(position.qty)), "entry_key": plan["entry_key"],
          "entry_date": plan.get("entry_date"), "entry_price": plan.get("entry_price"), "stop": stop,
          "target": tgt, "sessions_held": sessions, "last_price": price, "plan_source": plan.get("source"),
-         "broker_stop_working": bool(stops), "reason": None}
+         "broker_stop_working": bool(stops), "reason": None, "mode": plan.get("mode") or ("autonomy" if is_autonomy else "rules")}
     if price is not None and stop is not None and price <= stop:
         d["reason"] = "stop"
     elif price is not None and tgt is not None and price >= tgt:
-        d["reason"] = "target_2R"
-    elif sessions is not None and sessions >= EXIT_TIME_STOP_SESSIONS:
+        d["reason"] = "target" if is_autonomy else "target_2R"
+    elif sessions is not None and time_needed is not None and sessions >= time_needed:
         d["reason"] = "time_stop"
     return d
 
@@ -1264,7 +1297,7 @@ def evaluate_position(client, position, plan, live_orders, today, price):
 def latest_exit_for(entry_key):
     """Latest actual exit sell for this entry. Ignores stop-restore rows so a safety-net restore
     cannot look like an in-flight exit and block a later target, time-stop or stop-fallback sell."""
-    rows = _db_rows("SELECT * FROM exits WHERE entry_key = ? AND IFNULL(reason, '') IN ('stop','target_2R','time_stop') "
+    rows = _db_rows("SELECT * FROM exits WHERE entry_key = ? AND IFNULL(reason, '') IN ('stop','target_2R','target','time_stop') "
                     "ORDER BY attempt DESC LIMIT 1", (entry_key,))
     return rows[0] if rows else None
 
@@ -1377,6 +1410,70 @@ def place_restored_stop(client, symbol, qty, stop_price, entry_key):
             "qty": qty, "order_id": oid, "client_order_id": coid, "stop_price": float(stop_price)}
 
 
+REDUCING_SELL_PREFIX = "a200s"
+
+
+def reducing_sell_client_order_id(symbol, nonce=None):
+    """Deterministic-enough, unique, within Alpaca's 48-character client_order_id limit."""
+    import secrets as _secrets
+    tag = nonce or _secrets.token_hex(4)
+    safe = "".join(ch for ch in str(symbol) if ch.isalnum())[:8] or "X"
+    return f"{REDUCING_SELL_PREFIX}-{safe}-{tag}"[:48]
+
+
+def enqueue_reducing_sell_followup(client_order_id, order_id, symbol, stop_price, entry_key,
+                                   held_before=None, sell_qty=None):
+    """Watch a sell that cancelled a GTC stop (partial or full) and restore the stop for
+    whatever shares remain after the sell fills, or put it back if the sell is later rejected."""
+    if stop_price is None or not client_order_id:
+        return
+    enqueue_exit_followup({
+        "kind": "reducing_sell_restore",
+        "client_order_id": client_order_id,
+        "order_id": order_id,
+        "symbol": symbol,
+        "stop_price": stop_price,
+        "entry_key": entry_key or f"approve:{symbol}",
+        "held_before": held_before,
+        "sell_qty": sell_qty,
+        "started_mono": time_module.monotonic(),
+        "timeout": EXIT_SELL_FOLLOWUP_SECONDS,
+    })
+
+
+def handle_reducing_sell_followup(client, job):
+    """After a sell that cancelled the working GTC stop: restore it for remaining shares.
+
+    - Sell still live: keep waiting.
+    - Sell filled (or position gone): put the original stop back on any leftover long shares.
+    - Sell rejected / cancelled / expired: put the original stop back on whatever is still held.
+    Never places a second stop when one is already working (place_restored_stop is idempotent).
+    """
+    symbol = job["symbol"]
+    try:
+        if job.get("order_id"):
+            order = client.get_order_by_id(job["order_id"])
+        else:
+            order = client.get_order_by_client_id(job["client_order_id"])
+    except Exception:
+        order = None
+    if order is None:
+        return {"done": False, "detail": "order_not_found"}
+    st = order_status_str(order)
+    held = int(get_position_qty(client, symbol))
+    if st in LIVE_ORDER_STATUSES and held > 0 and not _exit_sell_is_fully_filled(order, held):
+        return {"done": False, "detail": f"still_live status={st}", "status": st}
+    if held <= 0:
+        return {"done": True, "detail": f"position_closed status={st}", "status": st}
+    if st in LIVE_ORDER_STATUSES and not _exit_sell_is_fully_filled(order, held):
+        return {"done": False, "detail": f"still_live status={st}", "status": st}
+    # Filled (partial or full, with shares left) or dead (rejected/cancelled/expired): restore.
+    result = place_restored_stop(client, symbol, held, job.get("stop_price"), job["entry_key"])
+    detail = f"reducing_sell status={st} filled_qty={_order_filled_qty(order) if order else 0} held={held} {result.get('detail')}"
+    print(f"STOP_RESTORE {symbol} {detail}")
+    return {"done": True, "detail": detail, "status": st, "restore": result}
+
+
 def enqueue_exit_followup(job):
     with EXIT_FOLLOWUP_LOCK:
         if any(j.get("client_order_id") == job.get("client_order_id") for j in EXIT_FOLLOWUPS):
@@ -1461,7 +1558,10 @@ def process_exit_followups(client=None, sleep=time_module.sleep):
     now = time_module.monotonic()
     finished, results = [], []
     for job in jobs:
-        outcome = handle_exit_sell_followup(client, job)
+        if job.get("kind") == "reducing_sell_restore":
+            outcome = handle_reducing_sell_followup(client, job)
+        else:
+            outcome = handle_exit_sell_followup(client, job)
         outcome["client_order_id"] = job.get("client_order_id")
         outcome["symbol"] = job.get("symbol")
         started = job.get("started_mono")
@@ -1845,6 +1945,16 @@ def exit_checks_summary():
 # === EXIT CHECKS (END) ===
 
 
+def _autonomy_status_block():
+    try:
+        import autonomy as _autonomy
+        _autonomy.init_autonomy_db()
+        return _autonomy.status_block()
+    except Exception as e:
+        enabled = os.getenv("AUTONOMY_MODE", "false").strip().lower() in ("true", "1", "yes", "on")
+        return {"enabled": enabled, "error": type(e).__name__}
+
+
 @app.on_event("startup")
 def startup():
     init_db()
@@ -1852,6 +1962,12 @@ def startup():
     start_stop_renewal_thread()
     init_exit_checks_db()
     start_exit_check_thread()
+    try:
+        import autonomy as _autonomy
+        _autonomy.init_autonomy_db()
+        _autonomy.on_startup()
+    except Exception as e:
+        print(f"LOG_ERROR autonomy startup: {type(e).__name__}")
 
 @app.get("/")
 def root():
@@ -1879,9 +1995,15 @@ def status():
             "max_positions": MAX_POSITIONS,
             "version": deployed_version(),
             "exit_checks": exit_checks_summary(),
+            "autonomy": _autonomy_status_block(),
         }
     except Exception as e:
-        return {"status": "error", "message": str(e), "version": deployed_version()}
+        body = {"status": "error", "message": str(e), "version": deployed_version()}
+        try:
+            body["autonomy"] = _autonomy_status_block()
+        except Exception:
+            pass
+        return body
 
 @app.get("/signals")
 def signals():
@@ -1950,6 +2072,21 @@ async def approve(request: Request):
         log_signal(action, ticker, "blocked", "approve: ticker required")
         return {"status": "error", "reason": "ticker_required", "message": "ticker required"}
 
+    # Autonomy mode: Rook's /approve posts are suggestions, not live orders.
+    # Flag off: this branch is skipped and /approve behaves exactly as before.
+    try:
+        import autonomy as _autonomy
+        autonomy_on = _autonomy.autonomy_mode_enabled()
+    except Exception:
+        autonomy_on = os.getenv("AUTONOMY_MODE", "false").strip().lower() in ("true", "1", "yes", "on")
+        _autonomy = None
+    if autonomy_on:
+        if _autonomy is None:
+            log_signal(action, ticker, "blocked", "approve: autonomy module unavailable; no order placed")
+            return {"status": "error", "reason": "suggestion_store_failed",
+                    "message": "autonomy mode is on but the suggestion could not be stored; no order was placed"}
+        return _autonomy.store_approve_suggestion(data, action, ticker, stop_raw)
+
     client = get_trading_client()
 
     if not is_market_open(client):
@@ -1980,6 +2117,7 @@ async def approve(request: Request):
 
         account = client.get_account()
         equity = float(account.equity)
+        pending_reduce = None
 
         # ---------- BUY ----------
         if action == "buy":
@@ -2120,14 +2258,19 @@ async def approve(request: Request):
             qty = requested if requested is not None else held
             # Same as a normal /approve sell: cancel the working GTC stop(s) first so the
             # market sell is not a second sell on the same shares, then sell.
-            cancel_open_stops(client, ticker)
+            cancelled_stops = cancel_open_stops(client, ticker) or []
             side = OrderSide.SELL
+            sell_coid = reducing_sell_client_order_id(ticker)
             order_data = MarketOrderRequest(
                 symbol=ticker,
                 qty=qty,
                 side=side,
                 time_in_force=TimeInForce.DAY,
+                client_order_id=sell_coid,
             )
+            pending_reduce = {
+                "held": held, "cancelled": cancelled_stops, "client_order_id": sell_coid, "qty": qty,
+            }
 
         # ---------- COVER (close short) ----------
         elif action == "cover":
@@ -2152,6 +2295,44 @@ async def approve(request: Request):
         if action == "buy":
             # Remember entry, ORIGINAL stop and 2R target for the exit checks. Never raises.
             record_entry_plan(ticker, order.id, entry, stop)
+        if action == "sell" and pending_reduce is not None:
+            try:
+                stop_price = None
+                for o in pending_reduce.get("cancelled") or []:
+                    sp = _f(getattr(o, "stop_price", None))
+                    if sp:
+                        stop_price = sp
+                        break
+                plan = None
+                try:
+                    plan = open_plan_for(ticker)
+                except Exception:
+                    plan = None
+                if stop_price is None and plan:
+                    stop_price = plan.get("original_stop")
+                if stop_price is not None:
+                    enqueue_reducing_sell_followup(
+                        client_order_id=pending_reduce["client_order_id"],
+                        order_id=str(getattr(order, "id", "") or ""),
+                        symbol=ticker,
+                        stop_price=stop_price,
+                        entry_key=(plan or {}).get("entry_key") or f"approve:{ticker}",
+                        held_before=pending_reduce.get("held"),
+                        sell_qty=pending_reduce.get("qty"),
+                    )
+            except Exception as e:
+                print(f"LOG_ERROR reducing-sell follow-up enqueue failed: {type(e).__name__}")
+        try:
+            import autonomy as _autonomy
+            _autonomy.init_autonomy_db()
+            _autonomy.record_trade_event(
+                "rules", "approve", action, ticker, qty,
+                price=None, stop=stop if action in ("buy", "short") else None,
+                order_id=str(getattr(order, "id", "") or ""),
+                client_order_id=getattr(order_data, "client_order_id", None),
+            )
+        except Exception as e:
+            print(f"LOG_ERROR record_trade_event failed: {type(e).__name__}")
         detail = f"approve paper {action} {qty} order {order.id}"
         extra = None
         if halted_day:
@@ -2241,3 +2422,8 @@ async def webhook(request: Request):
     # we implement a thin wrapper that posts internally via the same rules.
     # Direct call of the approve handler logic is duplicated lightly here for compatibility.
     return await approve(request)
+
+
+# Autonomy endpoints (/autonomy/*, GET /compare). Inert until AUTONOMY_MODE is on.
+import autonomy as autonomy_mod
+autonomy_mod.mount(app)
