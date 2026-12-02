@@ -28,6 +28,7 @@ class Runtime:
         self.engine: Any = None
         self.scheduler: Any = None
         self.error: Optional[str] = None
+        self.ledgers: Any = None   # desk ledger job (cron/ledgers): paper bookkeeping only, separate from trading
 
 
 # Deployed version (read-only, on /status). Railway sets RAILWAY_GIT_COMMIT_SHA and RAILWAY_DEPLOYMENT_ID
@@ -78,18 +79,52 @@ def create_app(runtime: Optional[Runtime] = None, start_engine: bool = True) -> 
             log.exception("startup failed")
             rt.error = str(e)
 
+    def _hk_snapshot() -> Optional[dict]:
+        """Read-only HK figures for the desk's regime log: account equity and the trades table."""
+        equity = None
+        if rt.broker is not None:
+            try:
+                equity = _f(rt.broker.account().equity)
+            except Exception:
+                equity = None
+        trades = rt.ledger.recent_trades(500) if rt.ledger is not None else None
+        return {"equity": equity, "trades": trades}
+
+    def _start_ledgers() -> None:
+        # The desk ledger job never touches HK's engine, broker orders or rules. Any failure here is
+        # logged and shown on /ledgers/status; HK keeps running either way.
+        if not start_engine or rt.ledgers is not None:
+            return
+        try:
+            from cron.ledgers.service import LedgerService
+            rt.ledgers = LedgerService.from_env(hk_snapshot=_hk_snapshot)
+            rt.ledgers.start()
+        except Exception:
+            log.exception("desk ledger job failed to load (HK Connection is unaffected)")
+
     def _shutdown() -> None:
         if rt.scheduler is not None:
             rt.scheduler.shutdown()
+        if rt.ledgers is not None:
+            try:
+                rt.ledgers.shutdown()
+            except Exception:
+                pass
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         _startup()
+        _start_ledgers()
         yield
         _shutdown()
 
     app = FastAPI(title="HK Connection (paper)", lifespan=lifespan)
     app.state.rt = rt
+    try:
+        from cron.ledgers.service import make_router
+        app.include_router(make_router(lambda: rt.ledgers))
+    except Exception:
+        log.exception("desk ledger endpoints not mounted (HK Connection is unaffected)")
 
     @app.get("/")
     def root() -> dict:
