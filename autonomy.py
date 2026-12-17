@@ -921,6 +921,26 @@ def process_decision(body: dict, client=None) -> dict:
             return {"status_code": 400, "status": "error", "reason": "limit_required", "decision_id": row_id,
                     "message": "a limit order needs a limit price"}
 
+    # Hedge sleeve: HEDGE_TICKER is managed only by POST /hedge, in both modes.
+    if main.is_hedge_symbol(symbol):
+        row_id = insert_decision_row({**base_fields, "status": "blocked", "result": "blocked",
+                                      "reason": "hedge_ticker_reserved"})
+        return {"status_code": 409, "status": "refused", "reason": "hedge_ticker_reserved", "decision_id": row_id,
+                "message": f"{symbol} is the hedge sleeve ticker; its weight is set with POST /hedge"}
+    # Hedge carve-out: a buy's notional may not exceed equity left after the hedge target value.
+    if action == "buy" and not guard and qty:
+        px = limit_price if (order_type == "limit" and limit_price) else last
+        eq = _as_float(getattr(account, "equity", None))
+        if px and eq is not None:
+            room = main.hedge_sizing_equity(eq)
+            if room < eq and qty * px > room + 1e-9:
+                row_id = insert_decision_row({**base_fields, "status": "blocked", "result": "blocked",
+                                              "reason": "hedge_carve_out"})
+                return {"status_code": 422, "status": "rejected", "reason": "hedge_carve_out",
+                        "decision_id": row_id,
+                        "message": (f"buy notional {qty * px:.2f} is above the {room:.2f} of equity left after "
+                                    f"the hedge sleeve's target value")}
+
     if guard:
         row_id = insert_decision_row({**base_fields, "status": "blocked", "result": "blocked",
                                       "reason": guard.get("detail") or guard["reason"]})
