@@ -368,6 +368,22 @@ def get_alpaca_secret():
 def get_trading_client():
     return TradingClient(get_alpaca_key(), get_alpaca_secret(), paper=True)
 
+def is_hedge_symbol(symbol):
+    """True only for HEDGE_TICKER (default SH). See hedge.py; never raises."""
+    try:
+        import hedge as _hedge
+        return _hedge.is_hedge_ticker(symbol)
+    except Exception:
+        return False
+
+def hedge_sizing_equity(equity):
+    """Equity a non-hedge buy may size against: max(0, equity - hedge target value)."""
+    try:
+        import hedge as _hedge
+        return _hedge.sizing_equity(equity)
+    except Exception:
+        return float(equity)
+
 def is_market_open(client=None):
     """Holiday-aware. Uses Alpaca clock."""
     try:
@@ -761,6 +777,8 @@ def list_renewable_stops(client):
                 continue
             if not is_stop_order(o) or order_status_str(o) not in RENEWABLE_STOP_STATUSES:
                 continue
+            if is_hedge_symbol(getattr(o, "symbol", None)):
+                continue   # hedge sleeve: no stop, never renewed
             seen.add(oid)
             out.append(o)
     return out
@@ -916,6 +934,9 @@ def retry_pending_repairs(client=None, sleep=time_module.sleep):
     with STOP_RENEWAL_LOCK:
         client = client or get_trading_client()
         for p in pending:
+            if is_hedge_symbol(p["symbol"]):
+                clear_pending_repair(p["symbol"])
+                continue
             held = get_position_qty(client, p["symbol"])
             if (p["side"] == "sell" and held <= 0) or (p["side"] == "buy" and held >= 0):
                 clear_pending_repair(p["symbol"])
@@ -1383,6 +1404,8 @@ def place_restored_stop(client, symbol, qty, stop_price, entry_key):
     Idempotent: does nothing if a working stop or a live exit sell is already there, or if a restore
     with our deterministic client_order_id is already live. Sell-only; never falls through to a
     market exit (the stop-fallback path handles a price already through the stop)."""
+    if is_hedge_symbol(symbol):
+        return {"outcome": "skipped", "detail": "hedge_sleeve_no_stop", "qty": 0}
     held = int(get_position_qty(client, symbol))
     if held <= 0:
         return {"outcome": "skipped", "detail": "no_long_position", "qty": 0}
@@ -1427,6 +1450,8 @@ def enqueue_reducing_sell_followup(client_order_id, order_id, symbol, stop_price
     whatever shares remain after the sell fills, or put it back if the sell is later rejected."""
     if stop_price is None or not client_order_id:
         return
+    if is_hedge_symbol(symbol):
+        return   # hedge sleeve has no stop to restore
     enqueue_exit_followup({
         "kind": "reducing_sell_restore",
         "client_order_id": client_order_id,
@@ -1450,6 +1475,8 @@ def handle_reducing_sell_followup(client, job):
     Never places a second stop when one is already working (place_restored_stop is idempotent).
     """
     symbol = job["symbol"]
+    if is_hedge_symbol(symbol):
+        return {"done": True, "detail": "hedge_sleeve_no_stop"}
     try:
         if job.get("order_id"):
             order = client.get_order_by_id(job["order_id"])
@@ -1618,6 +1645,8 @@ def restore_missing_stops(client, positions, enabled, summary):
             qty = 0
         if qty <= 0:
             continue
+        if is_hedge_symbol(symbol):
+            continue   # hedge sleeve: no stop by design
         try:
             live = list_live_orders(client, symbol)
             if working_sell_stops(live) or open_non_stop_sells(live):
@@ -1788,6 +1817,9 @@ def run_exit_checks(client=None, now=None, slot="manual", enabled=None, sleep=ti
             if qty <= 0:
                 summary["skipped"].append({"symbol": symbol, "reason": "not_a_long_position"})
                 continue
+            if is_hedge_symbol(symbol):
+                summary["skipped"].append({"symbol": symbol, "reason": "hedge_sleeve_exempt"})
+                continue
             held_symbols.add(symbol)
             summary["positions_checked"] += 1
             try:
@@ -1912,6 +1944,11 @@ def exit_check_tick(now=None, client=None, sleep=time_module.sleep):
 def _exit_check_loop():
     while True:
         exit_check_tick()
+        try:   # hedge sleeve: apply a target stored outside regular hours (no-op unless pending)
+            import hedge as _hedge
+            _hedge.pending_tick()
+        except Exception as e:
+            print(f"HEDGE pending tick failed: {type(e).__name__}")
         time_module.sleep(EXIT_LOOP_SECONDS)
 
 
@@ -1955,12 +1992,25 @@ def _autonomy_status_block():
         return {"enabled": enabled, "error": type(e).__name__}
 
 
+def _hedge_status_block(account=None, positions=None):
+    try:
+        import hedge as _hedge
+        return _hedge.status_block(account=account, positions=positions)
+    except Exception as e:
+        return {"error": type(e).__name__}
+
+
 @app.on_event("startup")
 def startup():
     init_db()
     init_stop_renewal_db()
     start_stop_renewal_thread()
     init_exit_checks_db()
+    try:
+        import hedge as _hedge
+        _hedge.init_hedge_db()
+    except Exception as e:
+        print(f"LOG_ERROR hedge init: {type(e).__name__}")
     start_exit_check_thread()
     try:
         import autonomy as _autonomy
@@ -1996,6 +2046,7 @@ def status():
             "version": deployed_version(),
             "exit_checks": exit_checks_summary(),
             "autonomy": _autonomy_status_block(),
+            "hedge": _hedge_status_block(account, positions),
         }
     except Exception as e:
         body = {"status": "error", "message": str(e), "version": deployed_version()}
@@ -2041,6 +2092,7 @@ def positions():
                 "current_price": float(p.current_price) if p.current_price else None,
                 "unrealized_pl": float(p.unrealized_pl) if p.unrealized_pl else None,
                 "stop_price": stop_price,
+                "hedge": is_hedge_symbol(p.symbol),
             })
         return {"positions": out}
     except Exception as e:
@@ -2121,6 +2173,12 @@ async def approve(request: Request):
 
         # ---------- BUY ----------
         if action == "buy":
+            if is_hedge_symbol(ticker):
+                # The hedge ticker is managed only by POST /hedge (its own sizing, no stop).
+                log_signal(action, ticker, "blocked", "approve: hedge ticker is managed by /hedge")
+                return JSONResponse(status_code=409, content={
+                    "status": "refused", "reason": "hedge_ticker_reserved", "ticker": ticker,
+                    "message": f"{ticker} is the hedge sleeve ticker; set its weight with POST /hedge"})
             # Regime veto: a RISK-OFF reading refuses new long buys (exits are handled below, unaffected).
             regime_reading = shadow_regime()
             if regime_reading.get("veto") is True:
@@ -2173,7 +2231,9 @@ async def approve(request: Request):
                     action, ticker, stop_raw, "bad_stop",
                     f"stop must be at least {MIN_STOP_PCT*100:.1f}% below entry", entry=entry,
                 )
-            qty = compute_qty(equity, entry, stop, RISK_PCT)
+            # Hedge carve-out: size (1% risk and 25% cap) against equity left after the hedge target.
+            # With no hedge target set this equals account equity, i.e. unchanged behavior.
+            qty = compute_qty(hedge_sizing_equity(equity), entry, stop, RISK_PCT)
             if qty <= 0:
                 return {"status": "ignored", "reason": "size_zero", "message": "computed quantity is 0"}
 
@@ -2427,3 +2487,7 @@ async def webhook(request: Request):
 # Autonomy endpoints (/autonomy/*, GET /compare). Inert until AUTONOMY_MODE is on.
 import autonomy as autonomy_mod
 autonomy_mod.mount(app)
+
+# Hedge sleeve endpoints (POST /hedge, GET /hedge).
+import hedge as hedge_mod
+hedge_mod.mount(app)
