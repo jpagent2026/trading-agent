@@ -629,3 +629,23 @@ def test_status_autonomy_block_and_decision_records_plan(auto):
     from datetime import date
     ev = auto.evaluate_position(client, position, plan, [], date(2026, 12, 1), 120.0)
     assert ev["reason"] == "target" and ev["target"] == 120
+
+
+def test_paper_guard_accepts_alpaca_baseurl_enum():
+    from alpaca.common.enums import BaseURL
+    import autonomy as _a
+
+    class _C:
+        _base_url = BaseURL.TRADING_PAPER
+
+        def get_account(self):
+            return None
+
+    class _L:
+        _base_url = BaseURL.TRADING_LIVE
+
+        def get_account(self):
+            return None
+
+    assert _a.paper_only_error(_C()) is None
+    assert _a.paper_only_error(_L())["reason"] == "live_account_blocked"
