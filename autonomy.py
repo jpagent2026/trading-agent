@@ -281,7 +281,9 @@ def client_base_url(client) -> str:
     for attr in ("_base_url", "base_url"):
         val = getattr(client, attr, None)
         if val:
-            return str(val)
+            # alpaca-py stores an Enum (BaseURL.TRADING_PAPER); str() gives the
+            # member name, not the URL, so read .value when present.
+            return str(getattr(val, "value", val))
     return ""
 
 
